@@ -1,88 +1,154 @@
-/* DOM updates and number formatting are shared by world and detail summaries. */
-"use strict";
-(() => {
-  const app = window.OpenWarMap, formatter = new Intl.NumberFormat();
-  app.number = value => formatter.format(Number(value || 0));
-  app.percent = (value,total) => (total ? value/total*100 : 0).toFixed(1)+"%";
-  app.casualties = report => (report?.wardenCasualties || 0)+(report?.colonialCasualties || 0);
-  app.text = (id,value) => {
-    const element = app.ui[id];
-    if (element && element.textContent !== String(value)) element.textContent = String(value);
-  };
-  app.status = (type,text) => {
-    app.ui.connectionStatus.className = "status-pill is-"+type;
-    app.text("connectionStatus",text);
-  };
-  app.hourly = count => {
-    const war = app.war, start = Number(war?.conquestStartTime || 0);
-    const hours = start ? Math.max(0,(Number(war.conquestEndTime || Date.now())-start)/3600000) : 0;
-    return hours ? app.number(Math.round(count/hours))+"/hr" : "—/hr";
-  };
-  app.updateSummary = () => {
-    app.updateRegionSelect();
-    const war = app.war;
-    if (!war) {
-      for (const id of ["warNumber","warDuration","wardenVp","colonialVp","wardenCasualties",
-        "colonialCasualties","totalCasualtiesSummary"]) app.text(id,"—");
-      app.text("warPhase","Loading"); app.text("lastRefresh","Updated —");
-      app.ranks = new Map();
-      return;
-    }
-    let warden=0,colonial=0,wardenVp=0,colonialVp=0,scorched=0;
-    const reports = [];
-    for (const region of app.regions.values()) {
-      warden += region.report?.wardenCasualties || 0;
-      colonial += region.report?.colonialCasualties || 0;
-      if (region.report) reports.push(region);
-      for (const item of region.dynamic?.mapItems || []) if (item.flags & 1) {
-        if (item.teamId === "WARDENS") wardenVp++;
-        if (item.teamId === "COLONIALS") colonialVp++;
-        if (item.flags & 16) scorched++;
-      }
-    }
-    const total=warden+colonial, required=Math.max(0,(war.requiredVictoryTowns || 0)-scorched);
-    app.text("warNumber", war.warNumber ? "#"+war.warNumber : "—");
-    app.text("wardenVp",wardenVp+" / "+(required || "—")+" ("+app.percent(wardenVp,required)+")");
-    app.text("colonialVp",colonialVp+" / "+(required || "—")+" ("+app.percent(colonialVp,required)+")");
-    app.text("wardenCasualties",app.number(warden)+" ("+app.percent(warden,total)+")");
-    app.text("colonialCasualties",app.number(colonial)+" ("+app.percent(colonial,total)+")");
-    app.text("totalCasualtiesSummary",app.number(total)+" ("+app.hourly(total)+")");
-    app.text("warPhase",war.conquestEndTime ? "Ended "+new Date(war.conquestEndTime).toLocaleString() :
-      war.resistanceStartTime ? "Resistance" : "World Conquest");
-    const elapsed = Math.max(0,Number(war.conquestEndTime || Date.now())-Number(war.conquestStartTime || Date.now()));
-    app.text("warDuration",war.conquestStartTime ?
-      Math.floor(elapsed/86400000)+"d "+Math.floor(elapsed%86400000/3600000)+"h elapsed" : "Awaiting conquest");
-    app.ranks = new Map(reports.map(region => [region.name,{total:reports.length}]));
-    reports.sort((a,b) => app.casualties(b.report)-app.casualties(a.report))
-      .forEach((region,index) => { app.ranks.get(region.name).casualties=index+1; });
-    reports.sort((a,b) => (b.report.totalEnlistments || 0)-(a.report.totalEnlistments || 0))
-      .forEach((region,index) => { app.ranks.get(region.name).enlistments=index+1; });
-  };
+/* DOM summary formatting, stats updates, and region dropdown synchronization. */
 
-  const regionName = name => app.layout.byName.get(name)?.name || name.replace(/Hex$/, "");
+import { regionDisplayName } from "./layout.js";
+
+const numberFormatter = new Intl.NumberFormat();
+
+export function createUI(ui, state) {
+  const number = value => numberFormatter.format(Number(value || 0));
+  const percent = (value, total) => (total ? (value / total) * 100 : 0).toFixed(1) + "%";
+  const casualties = report => (report?.wardenCasualties || 0) + (report?.colonialCasualties || 0);
+
+  function setText(id, value) {
+    const el = ui[id];
+    if (el && el.textContent !== String(value)) el.textContent = String(value);
+  }
+
+  function setStatus(type, text) {
+    ui.connectionStatus.className = "status-pill is-" + type;
+    setText("connectionStatus", text);
+  }
+
+  function hourly(count) {
+    const war = state.war;
+    const start = Number(war?.conquestStartTime || 0);
+    const hours = start
+      ? Math.max(0, (Number(war.conquestEndTime || Date.now()) - start) / 3600000)
+      : 0;
+    return hours ? number(Math.round(count / hours)) + "/hr" : "—/hr";
+  }
+
   let regionOptionsKey = "";
-  app.syncView = () => {
-    app.ui.regionSelect.value = app.selected || "";
-    document.title = (app.selected ? regionName(app.selected) : "Foxhole war tracker") + " — OpenWarMap";
-  };
-  app.updateRegionSelect = () => {
-    const key = app.maps.join(",");
-    if (key !== regionOptionsKey || !app.ui.regionSelect.options?.length) {
+
+  function syncView() {
+    ui.regionSelect.value = state.selected || "";
+    document.title = (state.selected ? regionDisplayName(state.selected) : "Foxhole war tracker") + " — OpenWarMap";
+  }
+
+  function updateRegionSelect() {
+    const key = state.maps.join(",");
+    if (key !== regionOptionsKey || !ui.regionSelect.options?.length) {
       regionOptionsKey = key;
       const fragment = document.createDocumentFragment();
       const overview = document.createElement("option");
       overview.value = "";
       overview.textContent = "World overview";
       fragment.append(overview);
-      for (const name of [...app.maps].sort((a,b) => regionName(a).localeCompare(regionName(b)))) {
+
+      for (const name of [...state.maps].sort((a, b) => regionDisplayName(a).localeCompare(regionDisplayName(b)))) {
         const option = document.createElement("option");
         option.value = name;
-        option.textContent = regionName(name);
+        option.textContent = regionDisplayName(name);
         fragment.append(option);
       }
-      app.ui.regionSelect.replaceChildren(fragment);
+      ui.regionSelect.replaceChildren(fragment);
     }
-    app.ui.regionSelect.disabled = !app.maps.length;
-    app.syncView();
+    ui.regionSelect.disabled = !state.maps.length;
+    syncView();
+  }
+
+  function updateSummary() {
+    updateRegionSelect();
+    const war = state.war;
+    if (!war) {
+      for (const id of [
+        "warNumber", "warDuration", "wardenVp", "colonialVp",
+        "wardenCasualties", "colonialCasualties", "totalCasualtiesSummary"
+      ]) {
+        setText(id, "—");
+      }
+      setText("warPhase", "Loading");
+      setText("lastRefresh", "Updated —");
+      state.ranks = new Map();
+      return;
+    }
+
+    let warden = 0, colonial = 0, wardenVp = 0, colonialVp = 0, scorched = 0;
+    const reports = [];
+    for (const region of state.regions.values()) {
+      warden += region.report?.wardenCasualties || 0;
+      colonial += region.report?.colonialCasualties || 0;
+      if (region.report) reports.push(region);
+      for (const item of region.dynamic?.mapItems || []) {
+        if (item.flags & 1) {
+          if (item.teamId === "WARDENS") wardenVp++;
+          if (item.teamId === "COLONIALS") colonialVp++;
+          if (item.flags & 16) scorched++;
+        }
+      }
+    }
+
+    const total = warden + colonial;
+    const required = Math.max(0, (war.requiredVictoryTowns || 0) - scorched);
+    setText("warNumber", war.warNumber ? "#" + war.warNumber : "—");
+    setText("wardenVp", `${wardenVp} / ${required || "—"} (${percent(wardenVp, required)})`);
+    setText("colonialVp", `${colonialVp} / ${required || "—"} (${percent(colonialVp, required)})`);
+    setText("wardenCasualties", `${number(warden)} (${percent(warden, total)})`);
+    setText("colonialCasualties", `${number(colonial)} (${percent(colonial, total)})`);
+    setText("totalCasualtiesSummary", `${number(total)} (${hourly(total)})`);
+    setText(
+      "warPhase",
+      war.conquestEndTime
+        ? "Ended " + new Date(war.conquestEndTime).toLocaleString()
+        : war.resistanceStartTime
+          ? "Resistance"
+          : "World Conquest"
+    );
+
+    const elapsed = Math.max(
+      0,
+      Number(war.conquestEndTime || Date.now()) - Number(war.conquestStartTime || Date.now())
+    );
+    setText(
+      "warDuration",
+      war.conquestStartTime
+        ? `${Math.floor(elapsed / 86400000)}d ${Math.floor((elapsed % 86400000) / 3600000)}h elapsed`
+        : "Awaiting conquest"
+    );
+
+    state.ranks = new Map(reports.map(r => [r.name, { total: reports.length }]));
+    reports
+      .sort((a, b) => casualties(b.report) - casualties(a.report))
+      .forEach((r, idx) => { state.ranks.get(r.name).casualties = idx + 1; });
+    reports
+      .sort((a, b) => (b.report.totalEnlistments || 0) - (a.report.totalEnlistments || 0))
+      .forEach((r, idx) => { state.ranks.get(r.name).enlistments = idx + 1; });
+  }
+
+  function updateDetail(errorMsg = null) {
+    if (!state.selected) return;
+    const region = state.regions.get(state.selected);
+    const report = region?.report;
+    const warden = report?.wardenCasualties || 0;
+    const colonial = report?.colonialCasualties || 0;
+    const total = warden + colonial;
+
+    setText("detailWardenCas", report ? `${number(warden)} (${percent(warden, total)})` : "—");
+    setText("detailColonialCas", report ? `${number(colonial)} (${percent(colonial, total)})` : "—");
+    setText("detailTotalCas", report ? `${number(total)} (${hourly(total)})` : "—");
+    setText("detailEnlistments", report ? number(report.totalEnlistments) : "—");
+    setText(
+      "detailUpdated",
+      errorMsg || (region?.updated ? "Updated " + new Date(region.updated).toLocaleTimeString() : "Awaiting live data")
+    );
+  }
+
+  return {
+    formatters: { number, percent, casualties },
+    setText,
+    setStatus,
+    syncView,
+    updateSummary,
+    updateDetail
   };
-})();
+}

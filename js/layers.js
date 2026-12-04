@@ -1,107 +1,210 @@
-/* Menus are reconciled only when their available icon types change. */
-"use strict";
-(() => {
-  const app = window.OpenWarMap;
-  let worldMenu, detailMenu, worldList, detailList;
+/* Lazy-populated icon layer menus grouped into Bases, Structures, and Resources, with Solo controls. */
+
+import { ICONS, RESOURCE_TYPES, iconName, itemFilterKey } from "./config.js";
+
+const SPECIAL_ENTRIES = {
+  victory: { label: "Victory Bases", file: "MapIconVictory.png", order: 0 },
+  town: { label: "Town Bases", file: "MapIconTownBaseTier1.png", order: 1 },
+  relic: { label: "Relic Bases", file: "MapIconRelicBase.png", order: 2 }
+};
+
+export function createLayerMenus({ state, worldMenu, worldList, detailMenu, detailList, onChange }) {
   const signatures = new WeakMap();
-  const category = type => app.config.resourceTypes.has(type) ? 'resources' : 'structures';
-  function enabled(type, detail, worldTypes) {
-    if (detail) return !app.hiddenIcons.has(type);
-    return worldTypes.has(type);
+
+  function getGroup(key) {
+    if (SPECIAL_ENTRIES[key]) return "bases";
+    return RESOURCE_TYPES.has(Number(key)) ? "resources" : "structures";
   }
-  function setEnabled(type, checked, detail) {
-    if (detail) {
-      if (checked) app.hiddenIcons.delete(type); else app.hiddenIcons.add(type);
-    } else {
-      if (checked) app.worldIcons.add(type);
-      else app.worldIcons.delete(type);
-    }
+
+  function getEntryMeta(key) {
+    if (SPECIAL_ENTRIES[key]) return SPECIAL_ENTRIES[key];
+    const type = Number(key);
+    return {
+      label: iconName(type),
+      file: ICONS[type]?.[1] || null,
+      fallback: String(type)
+    };
   }
-  function sync(list, detail) {
-    const worldTypes = app.worldIcons;
-    for (const group of list.querySelectorAll('[data-icon-group]')) {
-      const inputs = [...group.querySelectorAll('input[data-icon-type]')];
-      for (const input of inputs) input.checked = enabled(Number(input.value), detail, worldTypes);
-      const master = group.querySelector('input[data-icon-category]');
-      const count = inputs.filter(input => input.checked).length;
+
+  function isEnabled(key, isDetail) {
+    return isDetail ? !state.hiddenIcons.has(key) : !state.worldHiddenIcons.has(key);
+  }
+
+  function setEnabled(key, checked, isDetail) {
+    const hiddenSet = isDetail ? state.hiddenIcons : state.worldHiddenIcons;
+    if (checked) hiddenSet.delete(key);
+    else hiddenSet.add(key);
+  }
+
+  function sync(list, isDetail) {
+    for (const group of list.querySelectorAll("[data-icon-group]")) {
+      const inputs = [...group.querySelectorAll("input[data-icon-key]")];
+      for (const input of inputs) input.checked = isEnabled(input.value, isDetail);
+      const master = group.querySelector("input[data-icon-category]");
+      const soloBtn = group.querySelector("button[data-solo-category]");
+      const count = inputs.filter(i => i.checked).length;
       master.checked = inputs.length > 0 && count === inputs.length;
       master.indeterminate = count > 0 && count < inputs.length;
       master.disabled = !inputs.length;
+      if (soloBtn) soloBtn.disabled = !inputs.length;
     }
   }
-  function fill(list, types, detail) {
-    const sorted = [...types].sort((a,b) => app.config.iconName(a).localeCompare(app.config.iconName(b)));
-    const key = sorted.join(",") + (detail ? ":"+app.selected : "");
-    if (signatures.get(list) === key) { sync(list, detail); return; }
-    signatures.set(list,key);
+
+  function sortKeys(keys) {
+    return [...keys].sort((a, b) => {
+      const sa = SPECIAL_ENTRIES[a];
+      const sb = SPECIAL_ENTRIES[b];
+      if (sa && sb) return sa.order - sb.order;
+      if (sa) return -1;
+      if (sb) return 1;
+      return iconName(Number(a)).localeCompare(iconName(Number(b)));
+    });
+  }
+
+  function fill(list, keys, isDetail) {
+    const sorted = sortKeys(keys);
+    const sig = sorted.join(",") + (isDetail ? ":" + state.selected : "");
+    if (signatures.get(list) === sig) {
+      sync(list, isDetail);
+      return;
+    }
+    signatures.set(list, sig);
+
     const fragment = document.createDocumentFragment();
     const groups = new Map();
-    for (const [key, name] of [['structures', 'Structures'], ['resources', 'Resources']]) {
-      const group = document.createElement('div'); group.dataset.iconGroup = key;
-      const heading = document.createElement('label'); heading.className = 'icon-group-heading';
-      const master = document.createElement('input'); master.type = 'checkbox'; master.dataset.iconCategory = key;
-      const text = document.createElement('strong'); text.textContent = name;
-      heading.append(master, text); group.append(heading); fragment.append(group); groups.set(key, group);
+    for (const [groupKey, title] of [
+      ["bases", "Bases"],
+      ["structures", "Structures"],
+      ["resources", "Resources"]
+    ]) {
+      const group = document.createElement("div");
+      group.dataset.iconGroup = groupKey;
+
+      const headingRow = document.createElement("div");
+      headingRow.className = "icon-layer-row icon-group-heading";
+
+      const heading = document.createElement("label");
+      const master = document.createElement("input");
+      master.type = "checkbox";
+      master.dataset.iconCategory = groupKey;
+      const text = document.createElement("strong");
+      text.textContent = title;
+      heading.append(master, text);
+
+      const solo = document.createElement("button");
+      solo.type = "button";
+      solo.className = "icon-solo-btn";
+      solo.dataset.soloCategory = groupKey;
+      solo.textContent = "Solo";
+      solo.title = `Show only ${title}`;
+
+      headingRow.append(heading, solo);
+      group.append(headingRow);
+      fragment.append(group);
+      groups.set(groupKey, group);
     }
-    for (const type of sorted) {
-      const label = document.createElement("label"), input = document.createElement("input");
-      input.type = "checkbox"; input.value = String(type);
-      input.checked = detail ? !app.hiddenIcons.has(type) : app.worldIcons.has(type);
-      input.dataset.iconType = String(type);
+
+    for (const key of sorted) {
+      const meta = getEntryMeta(key);
+      const row = document.createElement("div");
+      row.className = "icon-layer-row";
+
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = key;
+      input.checked = isEnabled(key, isDetail);
+      input.dataset.iconKey = key;
+
       const preview = document.createElement("span");
       preview.className = "world-icon-layer-preview";
       const fallback = document.createElement("span");
-      fallback.className = "world-icon-layer-enum"; fallback.textContent = String(type);
+      fallback.className = "world-icon-layer-enum";
+      fallback.textContent = meta.fallback || "";
       preview.append(fallback);
-      const file = app.config.icons[type]?.[1];
-      if (file) {
+
+      if (meta.file) {
         const image = document.createElement("img");
-        image.width = 18; image.height = 18; image.alt = ""; image.loading = "lazy";
+        image.width = 18;
+        image.height = 18;
+        image.alt = "";
+        image.loading = "lazy";
         image.onload = () => { fallback.hidden = true; };
         image.onerror = () => { image.remove(); fallback.hidden = false; };
-        image.src = "icons/"+file;
+        image.src = "icons/" + meta.file;
         preview.prepend(image);
       }
-      const text = document.createElement("span"); text.textContent = app.config.iconName(type);
-      label.append(input,preview,text); groups.get(category(type)).append(label);
+
+      const text = document.createElement("span");
+      text.textContent = meta.label;
+      label.append(input, preview, text);
+
+      const solo = document.createElement("button");
+      solo.type = "button";
+      solo.className = "icon-solo-btn";
+      solo.dataset.soloKey = key;
+      solo.textContent = "Solo";
+      solo.title = `Show only ${meta.label}`;
+
+      row.append(label, solo);
+      groups.get(getGroup(key)).append(row);
     }
+
     if (!sorted.length) {
-      const empty = document.createElement("span"); empty.className = "world-icon-layer-empty";
-      empty.textContent = "No map icons available."; fragment.append(empty);
+      const empty = document.createElement("span");
+      empty.className = "world-icon-layer-empty";
+      empty.textContent = "No map icons available.";
+      fragment.append(empty);
     }
+
     list.replaceChildren(fragment);
-    sync(list, detail);
+    sync(list, isDetail);
   }
-  app.updateMenus = () => {
-    if (worldMenu?.open) {
-      const types = new Set();
-      for (const region of app.regions.values()) for (const item of region.items) {
-        if (!(item.flags & 1) && !app.config.baseTypes.has(item.iconType)) types.add(item.iconType);
+
+  function update() {
+    if (worldMenu.open) {
+      const keys = new Set();
+      for (const region of state.regions.values()) {
+        for (const item of region.items) keys.add(itemFilterKey(item));
       }
-      fill(worldList,types,false);
+      fill(worldList, keys, false);
     }
-    if (detailMenu?.open) {
-      fill(detailList,new Set((app.regions.get(app.selected)?.items || []).map(item => item.iconType)),true);
+    if (detailMenu.open) {
+      const items = state.regions.get(state.selected)?.items || [];
+      fill(detailList, new Set(items.map(itemFilterKey)), true);
     }
-  };
-  app.setupMenus = () => {
-    worldMenu = document.getElementById("worldIconLayerMenu");
-    worldList = document.getElementById("worldIconLayerList");
-    detailMenu = document.getElementById("detailIconLayerMenu");
-    detailList = document.getElementById("detailIconLayerList");
-    for (const [menu,isDetail] of [[worldMenu,false],[detailMenu,true]]) {
-      menu.addEventListener("toggle", app.updateMenus);
-      menu.addEventListener("change", event => {
-        const input = event.target.closest('input[data-icon-type], input[data-icon-category]');
-        if (!input) return;
-        const list = isDetail ? detailList : worldList;
-        const types = input.dataset.iconCategory
-          ? [...input.closest('[data-icon-group]').querySelectorAll('input[data-icon-type]')].map(child => Number(child.value))
-          : [Number(input.value)];
-        for (const type of types) setEnabled(type, input.checked, isDetail);
-        sync(list, isDetail);
-        app.render.request(isDetail ? "detail" : "world");
-      });
-    }
-  };
-})();
+  }
+
+  for (const [menu, isDetail] of [[worldMenu, false], [detailMenu, true]]) {
+    menu.addEventListener("toggle", update);
+
+    menu.addEventListener("change", event => {
+      const input = event.target.closest("input[data-icon-key], input[data-icon-category]");
+      if (!input) return;
+      const list = isDetail ? detailList : worldList;
+      const keys = input.dataset.iconCategory
+        ? [...input.closest("[data-icon-group]").querySelectorAll("input[data-icon-key]")].map(c => c.value)
+        : [input.value];
+      for (const key of keys) setEnabled(key, input.checked, isDetail);
+      sync(list, isDetail);
+      onChange(isDetail ? "detail" : "world");
+    });
+
+    menu.addEventListener("click", event => {
+      const btn = event.target.closest("button[data-solo-key], button[data-solo-category]");
+      if (!btn || btn.disabled) return;
+      const list = isDetail ? detailList : worldList;
+      const allKeys = [...list.querySelectorAll("input[data-icon-key]")].map(c => c.value);
+      const keep = btn.dataset.soloCategory
+        ? new Set(
+            [...btn.closest("[data-icon-group]").querySelectorAll("input[data-icon-key]")].map(c => c.value)
+          )
+        : new Set([btn.dataset.soloKey]);
+      for (const key of allKeys) setEnabled(key, keep.has(key), isDetail);
+      sync(list, isDetail);
+      onChange(isDetail ? "detail" : "world");
+    });
+  }
+
+  return { update };
+}

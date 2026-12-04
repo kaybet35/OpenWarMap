@@ -1,7 +1,14 @@
-/* Fixed world coordinates are shared by geometry, drawing and hit testing. */
-"use strict";
-(() => {
-  const tiles = [
+/* Fixed Foxhole world hex coordinates and CRS.Simple projection helpers. */
+
+export const WORLD_WIDTH = 10242;
+export const WORLD_HEIGHT = 6218;
+export const MAX_NATIVE_ZOOM = 5;
+export const WORLD_SCALE_DIVISOR = 2 ** MAX_NATIVE_ZOOM; // 32
+
+export const DETAIL_WIDTH = 1024;
+export const DETAIL_HEIGHT = 888;
+
+const RAW_TILES = [
   ["Olavi's Wake", "OlavisWakeHex", 0, 4],
   ["Pari Peak", "PariPeakHex", 1, 3],
   ["Palantine Berm", "PalantineBermHex", 1, 5],
@@ -55,12 +62,57 @@
   ["The Fingers", "TheFingersHex", 11, 7],
   ["Tyrant Foothills", "TyrantFoothillsHex", 11, 9],
   ["Piper's Enclave", "PipersEnclaveHex", 12, 8]
-].map(([name, mapName, col, row]) => {
-    const x = 512 + col * 768, y = 444 + row * 444;
-    return { name, mapName, x, y, bounds: { x: x - 514, y: y - 446, width: 1028, height: 892 },
-      polygon: [{x:x-514,y}, {x:x-256,y:y-446}, {x:x+256,y:y-446},
-        {x:x+514,y}, {x:x+256,y:y+446}, {x:x-256,y:y+446}] };
-  });
-  window.OpenWarMap.layout = { tiles, width: 10242, height: 6218,
-    byName: new Map(tiles.map(tile => [tile.mapName, tile])) };
-})();
+];
+
+export const TILES = RAW_TILES.map(([name, mapName, col, row]) => {
+  const x = 512 + col * 768;
+  const y = 444 + row * 444;
+  return {
+    name,
+    mapName,
+    col,
+    row,
+    x,
+    y,
+    bounds: { x: x - 514, y: y - 446, width: 1028, height: 892 },
+    polygon: [
+      { x: x - 514, y },
+      { x: x - 256, y: y - 446 },
+      { x: x + 256, y: y - 446 },
+      { x: x + 514, y },
+      { x: x + 256, y: y + 446 },
+      { x: x - 256, y: y + 446 }
+    ]
+  };
+});
+
+export const TILES_BY_NAME = new Map(TILES.map(tile => [tile.mapName, tile]));
+
+export function regionDisplayName(mapName) {
+  return TILES_BY_NAME.get(mapName)?.name || mapName.replace(/Hex$/, "");
+}
+
+export function regionImageUrl(mapName) {
+  const stem = mapName
+    .replace(/Hex$/i, "")
+    .replace(/^DeadLands$/i, "Deadlands");
+  return `img/regions/Map${stem}Hex.webp`;
+}
+
+/** Convert world pixel (wx, wy) to Leaflet L.CRS.Simple [lat, lng]. */
+export function worldToLatLng(wx, wy) {
+  return [-wy / WORLD_SCALE_DIVISOR, wx / WORLD_SCALE_DIVISOR];
+}
+
+/** Convert Leaflet L.CRS.Simple LatLng to world pixel {x, y}. */
+export function latLngToWorld(latlng) {
+  return {
+    x: latlng.lng * WORLD_SCALE_DIVISOR,
+    y: -latlng.lat * WORLD_SCALE_DIVISOR
+  };
+}
+
+/** Convert normalized region point (0..1, 0..1) to detail-view [lat, lng]. */
+export function detailToLatLng(nx, ny) {
+  return [-ny * DETAIL_HEIGHT, nx * DETAIL_WIDTH];
+}

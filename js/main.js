@@ -1,176 +1,272 @@
-/* Single entry point and frame-coalesced pointer interactions. */
-"use strict";
-(() => {
-  const app = window.OpenWarMap;
-  function setupCollapsibleControls() {
-    const session = document.querySelector('.session-controls');
-    const toggles = document.querySelectorAll('.mobile-panel-toggle');
-    const updatePosition = () => document.getElementById('main').style.setProperty('--mobile-tools-top', (session.offsetTop + session.offsetHeight + 8) + 'px');
-    for (const toggle of toggles) {
-      toggle.addEventListener('click', () => {
-        const expanded = toggle.getAttribute('aria-expanded') !== 'true';
-        toggle.setAttribute('aria-expanded', String(expanded));
-        if (!expanded) {
-          for (const menu of document.getElementById(toggle.getAttribute('aria-controls')).querySelectorAll('details[open]')) menu.open = false;
-        }
-        updatePosition();
-      });
-    }
-    document.querySelector('.skip-link').addEventListener('click', () => {
-      session.querySelector('.mobile-panel-toggle').setAttribute('aria-expanded', 'true');
+/* Application entry point wiring WarAPI store, Leaflet maps, and floating UI controls. */
+
+import { regionDisplayName } from "./layout.js";
+import { createStore, DEFAULT_WORLD_LAYERS, DEFAULT_DETAIL_LAYERS } from "./api.js";
+import { createWorldMap } from "./worldMap.js";
+import { createDetailMap } from "./detailMap.js";
+import { createLayerMenus } from "./layers.js";
+import { createUI } from "./ui.js";
+import { setIconLoadCallback } from "./icons.js";
+
+function setupCollapsibleControls() {
+  const session = document.querySelector(".session-controls");
+  const toggles = document.querySelectorAll(".mobile-panel-toggle");
+  const mainEl = document.getElementById("main");
+  const updatePosition = () => {
+    mainEl.style.setProperty("--tools-top", session.offsetTop + session.offsetHeight + 8 + "px");
+  };
+
+  for (const toggle of toggles) {
+    toggle.addEventListener("click", () => {
+      const expanded = toggle.getAttribute("aria-expanded") !== "true";
+      toggle.setAttribute("aria-expanded", String(expanded));
+      if (!expanded) {
+        const panel = document.getElementById(toggle.getAttribute("aria-controls"));
+        for (const menu of panel.querySelectorAll("details[open]")) menu.open = false;
+      }
       updatePosition();
     });
-    if (typeof ResizeObserver === 'function') new ResizeObserver(updatePosition).observe(session);
-    else window.addEventListener('resize', updatePosition, {passive:true});
+  }
+
+  document.querySelector(".skip-link")?.addEventListener("click", () => {
+    session.querySelector(".mobile-panel-toggle")?.setAttribute("aria-expanded", "true");
     updatePosition();
+  });
+
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(updatePosition).observe(session);
+  } else {
+    window.addEventListener("resize", updatePosition, { passive: true });
   }
-  function setupPointers() {
-    const worldTooltip = document.createElement("div");
-    worldTooltip.className = "map-tooltip hidden";
-    app.ui.worldCanvas.parentElement.appendChild(worldTooltip);
-    app.ui.worldCanvas.style.cursor = "grab";
-    let pointerFrame = 0, latest = null, contentKey = "";
-    function hide() {
-      latest = null;
-      worldTooltip.classList.add("hidden");
-      app.ui.mapTooltip.classList.add("hidden");
-      contentKey = "";
+  updatePosition();
+}
+
+function init() {
+  const ui = {};
+  document.querySelectorAll("[id]").forEach(el => { ui[el.id] = el; });
+
+  let worldMap = null;
+  let detailMap = null;
+  let layerMenus = null;
+  let uiCtrl = null;
+  let returnFocus = null;
+
+  const store = createStore({
+    onStatus(type, text) {
+      uiCtrl.setStatus(type, text);
+    },
+    onWorldRefreshed(failedCount) {
+      uiCtrl.setText(
+        "lastRefresh",
+        (failedCount ? "Checked " : "Updated ") + new Date().toLocaleTimeString()
+      );
+    },
+    onDataUpdated(detailError = null) {
+      uiCtrl.updateSummary();
+      uiCtrl.updateDetail(detailError);
+      layerMenus.update();
+      worldMap.requestRedraw();
+      detailMap.requestRedraw();
+    },
+    onOpenRegion(name) {
+      returnFocus = document.activeElement;
+      worldMap.hideTooltip();
+      ui.worldPanel.hidden = true;
+      ui.detailPanel.hidden = false;
+      ui.detailPanel.classList.remove("hidden");
+      ui.closeDetail.hidden = false;
+      ui.closeDetail.classList.remove("hidden");
+
+      const title = regionDisplayName(name);
+      uiCtrl.setText("detailTitle", title);
+      ui.detailMap.setAttribute("aria-label", "Map of " + title);
+      uiCtrl.syncView();
+      uiCtrl.updateDetail();
+      layerMenus.update();
+
+      const focusTarget = ui.detailTitle.getClientRects?.().length === 0 ? ui.closeDetail : ui.detailTitle;
+      focusTarget?.focus?.({ preventScroll: true });
+
+      detailMap.loadRegionImage(name);
+    },
+    onCloseRegion() {
+      const restoreFocus =
+        document.activeElement === ui.closeDetail || ui.detailPanel.contains(document.activeElement);
+      detailMap.clear();
+      ui.closeDetail.hidden = true;
+      ui.closeDetail.classList.add("hidden");
+      ui.detailPanel.hidden = true;
+      ui.detailPanel.classList.add("hidden");
+      ui.worldPanel.hidden = false;
+      uiCtrl.syncView();
+
+      if (restoreFocus) {
+        (returnFocus?.isConnected ? returnFocus : ui.regionSelect).focus?.();
+      }
+      worldMap.invalidateSize();
     }
-    function worldHit(event) {
-      const view = app.worldView;
-      if (!view) return null;
-      const rect = app.ui.worldCanvas.getBoundingClientRect();
-      const point = { x:(event.clientX-rect.left-view.offsetX)/view.scale,
-        y:(event.clientY-rect.top-view.offsetY)/view.scale };
-      return app.layout.tiles.find(tile => Math.abs(point.x-tile.x)<=514 &&
-        Math.abs(point.y-tile.y)<=446 && app.geometry.contains(point,tile.polygon));
+  });
+
+  const { state } = store;
+  uiCtrl = createUI(ui, state);
+
+  worldMap = createWorldMap({
+    container: ui.worldMap,
+    loadingEl: ui.worldLoading,
+    tooltipEl: ui.worldTooltip,
+    state,
+    formatters: uiCtrl.formatters
+  });
+
+  detailMap = createDetailMap({
+    container: ui.detailMap,
+    loadingEl: ui.detailLoading,
+    tooltipEl: ui.detailTooltip,
+    state
+  });
+
+  layerMenus = createLayerMenus({
+    state,
+    worldMenu: ui.worldIconLayerMenu,
+    worldList: ui.worldIconLayerList,
+    detailMenu: ui.detailIconLayerMenu,
+    detailList: ui.detailIconLayerList,
+    onChange(view) {
+      if (view === "detail") detailMap.requestRedraw();
+      else worldMap.requestRedraw();
     }
-    function show(event,detail) {
-      const canvas = detail ? app.ui.detailCanvas : app.ui.worldCanvas;
-      const tooltip = detail ? app.ui.mapTooltip : worldTooltip;
-      let title, rows, key;
-      if (detail) {
-        const rect = canvas.getBoundingClientRect(), x=event.clientX-rect.left, y=event.clientY-rect.top;
-        let hit;
-        const hits = app.detailHits || [];
-        for (let i=hits.length-1;i>=0;i--) {
-          const candidate=hits[i];
-          if ((x-candidate.x)**2+(y-candidate.y)**2 <= candidate.r**2) { hit=candidate; break; }
-        }
-        if (!hit) { hide(); return; }
-        const item=hit.item;
-        title=app.config.iconName(item.iconType);
-        rows=[item.teamId==="WARDENS" ? "Wardens" : item.teamId==="COLONIALS" ? "Colonials" : "Neutral"];
-        const flags=[[1,"Victory Base"],[4,"Build Site"],[16,"Scorched"],[32,"Town Claimed"]];
-        const names=flags.filter(([mask]) => item.flags&mask).map(([,name]) => name);
-        if (names.length) rows.push(names.join(" · "));
-        key="detail:"+item.iconType+":"+item.x+":"+item.y+":"+app.revision;
+  });
+
+  setIconLoadCallback(() => {
+    if (state.selected) detailMap.requestRedraw();
+    else worldMap.requestRedraw();
+  });
+
+  // Wire controls
+  ui.shardSelect.value = state.shard;
+  ui.shardSelect.addEventListener("change", () => {
+    worldMap.hideTooltip();
+    detailMap.hideTooltip();
+    store.switchShard(ui.shardSelect.value);
+  });
+
+  ui.refreshButton.addEventListener("click", () => {
+    store.refresh();
+    if (state.selected) store.refreshDetail();
+  });
+
+  ui.closeDetail.addEventListener("click", () => store.closeRegion());
+
+  ui.regionSelect.addEventListener("change", () => {
+    worldMap.hideTooltip();
+    if (ui.regionSelect.value) store.openRegion(ui.regionSelect.value);
+    else store.closeRegion();
+  });
+
+  const detailCheckboxes = [
+    ["showLabels", "labels"],
+    ["showSubregions", "subregions"],
+    ["showDetailGrid", "mapGrid"],
+    ["showFrontline", "frontline"]
+  ];
+
+  for (const btn of document.querySelectorAll("[data-map-reset]")) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.mapReset === "detail") {
+        Object.assign(state.detailLayers, DEFAULT_DETAIL_LAYERS);
+        for (const [id, key] of detailCheckboxes) ui[id].checked = state.detailLayers[key] === true;
+        state.hiddenIcons.clear();
+        layerMenus.update();
+        detailMap.fitRegion(true);
+        detailMap.requestRedraw();
       } else {
-        const tile=worldHit(event);
-        if (!tile) { hide(); return; }
-        title=tile.name; rows=[];
-        const report=app.regions.get(tile.mapName)?.report;
-        if (report) {
-          const w=report.wardenCasualties || 0,c=report.colonialCasualties || 0,t=w+c,rank=app.ranks?.get(tile.mapName);
-          rows=["Warden Casualties: "+app.number(w)+" ("+app.percent(w,t)+")",
-            "Colonial Casualties: "+app.number(c)+" ("+app.percent(c,t)+")",
-            "Total Casualties: "+app.number(t)+(rank ? " (#"+rank.casualties+" / "+rank.total+")" : ""),
-            "Enlistments: "+app.number(report.totalEnlistments)+(rank ? " (#"+rank.enlistments+" / "+rank.total+")" : "")];
+        Object.assign(state.layers, DEFAULT_WORLD_LAYERS);
+        for (const input of document.querySelectorAll("[data-world-layer]")) {
+          input.checked = state.layers[input.dataset.worldLayer] === true;
         }
-        key="world:"+tile.mapName+":"+app.revision;
+        state.worldHiddenIcons.clear();
+        layerMenus.update();
+        worldMap.fitWorld(true);
+        worldMap.requestRedraw();
       }
-      if (key!==contentKey) {
-        const heading=document.createElement("strong"); heading.textContent=title;
-        const nodes=[heading];
-        for (const row of rows) {
-          const span=document.createElement("span"); span.textContent=row;
-          if (row.startsWith("Warden")) span.className="warden-text";
-          if (row.startsWith("Colonial")) span.className="colonial-text";
-          nodes.push(document.createElement("br"),span);
-        }
-        tooltip.replaceChildren(...nodes); contentKey=key;
+    });
+  }
+
+  for (const input of document.querySelectorAll("[data-world-layer]")) {
+    const key = input.dataset.worldLayer;
+    input.checked = state.layers[key] === true;
+    input.addEventListener("change", () => {
+      state.layers[key] = input.checked;
+      worldMap.requestRedraw();
+    });
+  }
+
+  for (const [id, key] of detailCheckboxes) {
+    ui[id].checked = state.detailLayers[key] === true;
+    ui[id].addEventListener("change", () => {
+      state.detailLayers[key] = ui[id].checked;
+      detailMap.requestRedraw();
+    });
+  }
+
+  // Exclusive dropdown menus + click-outside + Escape handling
+  const menus = [...document.querySelectorAll("[data-layer-menu]")];
+  for (const menu of menus) {
+    menu.addEventListener("toggle", () => {
+      if (menu.open) {
+        for (const other of menus) if (other !== menu) other.open = false;
       }
-      tooltip.classList.remove("hidden");
-      const rect=canvas.parentElement.getBoundingClientRect();
-      tooltip.style.left=Math.max(0,Math.min(event.clientX-rect.left+14,rect.width-tooltip.offsetWidth-8))+"px";
-      tooltip.style.top=Math.max(0,Math.min(event.clientY-rect.top+14,rect.height-tooltip.offsetHeight-8))+"px";
-    }
-    for (const [canvas,detail] of [[app.ui.worldCanvas,false],[app.ui.detailCanvas,true]]) {
-      canvas.addEventListener("pointermove",event => {
-        if (event.pointerType==="touch" || app.camera.interacting(canvas)) return;
-        latest={ event,detail };
-        if (!pointerFrame) pointerFrame=requestAnimationFrame(() => {
-          pointerFrame=0;
-          if (latest) show(latest.event,latest.detail);
-        });
-      }, { passive:true });
-      canvas.addEventListener("mapgesture",hide);
-      canvas.addEventListener("pointerleave",hide,{passive:true});
-      canvas.addEventListener("pointercancel",hide,{passive:true});
-      canvas.addEventListener("click",event => {
-        if (detail) show(event,true);
-        else {
-          const tile=worldHit(event);
-          if (tile && app.maps.includes(tile.mapName)) { hide(); app.openRegion(tile.mapName); }
-        }
-      });
-    }
-    document.addEventListener("scroll",hide,{capture:true,passive:true});
-    app.ui.closeDetail.addEventListener("click",hide);
-    app.ui.regionSelect.addEventListener("change",hide);
-    app.ui.shardSelect.addEventListener("change",hide);
+    });
   }
-  function init() {
-    document.querySelectorAll("[id]").forEach(element => { app.ui[element.id]=element; });
-    app.setupMenus();
-    app.ui.shardSelect.addEventListener("change",() => app.switchShard(app.ui.shardSelect.value));
-    app.ui.refreshButton.addEventListener("click",() => app.refresh());
-    app.ui.closeDetail.addEventListener("click",app.closeRegion);
-    const menus = [...document.querySelectorAll("[data-layer-menu]")];
-    for (const menu of menus) menu.addEventListener("toggle", () => {
-      if (menu.open) for (const other of menus) if (other !== menu) other.open = false;
-    });
-    document.addEventListener("click", event => {
-      for (const menu of menus) if (menu.open && !menu.contains(event.target)) menu.open = false;
-    });
-    document.addEventListener("keydown", event => {
-      if (event.key !== "Escape") return;
-      const menu = menus.find(menu => menu.open);
-      if (menu) {
-        menu.open = false;
-        menu.querySelector("summary").focus();
-      } else if (app.selected) app.closeRegion();
-    });
-    app.ui.regionSelect.addEventListener("change", () => {
-      if (app.ui.regionSelect.value) app.openRegion(app.ui.regionSelect.value);
-      else app.closeRegion();
-    });
-    for (const input of document.querySelectorAll("[data-world-layer]")) {
-      const key=input.dataset.worldLayer;
-      input.checked=app.layers[key]===true;
-      input.addEventListener("change",() => { app.layers[key]=input.checked; app.render.request("world"); });
+  document.addEventListener("click", event => {
+    for (const menu of menus) {
+      if (menu.open && !menu.contains(event.target)) menu.open = false;
     }
-    for (const id of ["showLabels","showSubregions","showFrontline"]) {
-      app.ui[id].addEventListener("change",() => app.render.request("detail"));
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      const openMenu = menus.find(m => m.open);
+      if (openMenu) {
+        openMenu.open = false;
+        openMenu.querySelector("summary")?.focus();
+      } else if (state.selected) {
+        store.closeRegion();
+      }
+    } else if (
+      (event.key === "0" || event.key === "Home") &&
+      !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)
+    ) {
+      if (state.selected) detailMap.fitRegion(true);
+      else worldMap.fitWorld(true);
     }
-    setupCollapsibleControls();
-    app.camera.setup();
-    setupPointers();
-    const resize=() => app.render.request();
-    if (typeof ResizeObserver==="function") {
-      const observer=new ResizeObserver(resize);
-      observer.observe(app.ui.worldCanvas.parentElement);
-      observer.observe(app.ui.detailCanvas.parentElement);
-    } else window.addEventListener("resize",resize,{passive:true});
-    document.addEventListener("visibilitychange",app.visibilityChanged);
-    window.addEventListener("online",app.visibilityChanged);
-    window.addEventListener("pageshow",event => { if (event.persisted) app.visibilityChanged(); });
-    document.fonts?.ready.then(resize).catch(() => {});
-    app.updateSummary();
-    app.assets.start();
-    app.render.request();
-    app.refresh();
+  });
+
+  setupCollapsibleControls();
+
+  // Keep Leaflet maps properly sized on any viewport/orientation change
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => {
+      if (state.selected) detailMap.invalidateSize();
+      else worldMap.invalidateSize();
+    });
+    ro.observe(ui.worldMap);
+    ro.observe(ui.detailMap);
   }
-  if (document.readyState==="loading") document.addEventListener("DOMContentLoaded",init,{once:true});
-  else init();
-})();
+
+  document.addEventListener("visibilitychange", store.onVisibilityChanged);
+  window.addEventListener("online", store.onVisibilityChanged);
+  window.addEventListener("pageshow", e => { if (e.persisted) store.onVisibilityChanged(); });
+  document.fonts?.ready.then(() => {
+    worldMap.requestRedraw();
+    detailMap.requestRedraw();
+  }).catch(() => {});
+
+  uiCtrl.updateSummary();
+  store.refresh();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", init, { once: true });
+} else {
+  init();
+}
