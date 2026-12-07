@@ -24,7 +24,7 @@ export const DEFAULT_DETAIL_LAYERS = {
 
 export function createStore(callbacks) {
   const state = {
-    shard: "2",
+    shard: "1",
     war: null,
     maps: [],
     regions: new Map(),
